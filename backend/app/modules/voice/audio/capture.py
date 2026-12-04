@@ -8,38 +8,63 @@ RATE = 48_000
 MAX_BLOCKS = 50
 
 
+def _pcm(unit: float) -> int:
+    scaled = int(round(unit * 32767.0))
+    if scaled > 32767:
+        return 32767
+    if scaled < -32768:
+        return -32768
+    return scaled
+
+
 def resample_to_16k(samples: list[float] | list[int], rate: int = RATE) -> list[int]:
     """Linear group-average resampler from an integer ratio to 16 kHz."""
-    if not samples:
+    count = len(samples)
+    if count == 0:
         return []
-    values = [float(sample) for sample in samples]
     target = 16_000
     if rate == target:
-        resampled = values
-    elif rate > target and rate % target == 0:
+        return [_pcm(float(sample)) for sample in samples]
+    if rate > target and rate % target == 0:
         factor = rate // target
-        resampled = [
-            sum(values[index : index + factor]) / factor
-            for index in range(0, len(values) - factor + 1, factor)
-        ]
-    else:
-        ratio = target / float(rate)
-        count = max(1, int(len(values) * ratio))
-        resampled = []
-        for index in range(count):
-            position = index / ratio
-            left = int(position)
-            right = min(left + 1, len(values) - 1)
-            fraction = position - left
-            resampled.append(values[left] * (1 - fraction) + values[right] * fraction)
-    return [max(-32768, min(32767, int(round(value * 32767)))) for value in resampled]
+        usable = count - (count % factor)
+        output: list[int] = []
+        append = output.append
+        for index in range(0, usable, factor):
+            total = 0.0
+            for offset in range(factor):
+                total += float(samples[index + offset])
+            append(_pcm(total / factor))
+        return output
+    ratio = target / float(rate)
+    produced = max(1, int(count * ratio))
+    output = []
+    append = output.append
+    last = count - 1
+    for index in range(produced):
+        position = index / ratio
+        left = int(position)
+        if left >= last:
+            append(_pcm(float(samples[last])))
+            continue
+        fraction = position - left
+        mixed = float(samples[left]) * (1.0 - fraction) + float(samples[left + 1]) * fraction
+        append(_pcm(mixed))
+    return output
 
 
-def rms(samples: list[int] | list[float]) -> float:
-    if not samples:
+def rms(samples: list[int] | list[float], *, unit: bool = False) -> float:
+    count = len(samples)
+    if count == 0:
         return 0.0
-    total = sum(float(sample) ** 2 for sample in samples)
-    return min(1.0, (total / len(samples)) ** 0.5 / 32768.0)
+    total = 0.0
+    for sample in samples:
+        value = float(sample)
+        total += value * value
+    mean = (total / count) ** 0.5
+    if not unit:
+        mean /= 32768.0
+    return 1.0 if mean > 1.0 else mean
 
 
 class BlockQueue:
@@ -104,7 +129,7 @@ class CaptureStream:
             if status:
                 return
             try:
-                self.blocks.put([float(value) for value in indata.reshape(-1)])
+                self.blocks.put(indata.reshape(-1).tolist())
             except Exception:
                 return
 

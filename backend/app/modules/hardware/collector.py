@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from app.core.clock import iso
@@ -38,6 +39,22 @@ SKIP_FS = {
     "sysfs",
     "tmpfs",
     "tracefs",
+}
+# Network filesystems can block stat() for seconds. They are not local disks.
+SLOW_FS = {
+    "9p",
+    "afs",
+    "ceph",
+    "cifs",
+    "fuse.rclone",
+    "fuse.s3fs",
+    "fuse.sshfs",
+    "glusterfs",
+    "lustre",
+    "nfs",
+    "nfs4",
+    "smb3",
+    "smbfs",
 }
 CPU_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
 
@@ -136,6 +153,13 @@ def read_cpu_model(proc: Path) -> str | None:
     return None
 
 
+def _skips_disk(fstype: str, mount: str) -> bool:
+    kind = fstype.lower()
+    if kind in SKIP_FS or kind in SLOW_FS or mount.startswith("/snap"):
+        return True
+    return kind.startswith(("fuse.rclone", "fuse.s3fs", "fuse.sshfs"))
+
+
 def read_disks(proc: Path) -> list[dict]:
     text = _read(proc / "mounts")
     if text is None:
@@ -146,33 +170,40 @@ def read_disks(proc: Path) -> list[dict]:
         if len(parts) < 3:
             continue
         source, mount, fstype = parts[0], _unescape_mount(parts[1]), parts[2]
-        if fstype in SKIP_FS or mount.startswith("/snap"):
-            continue
-        try:
-            usage = shutil.disk_usage(mount)
-        except OSError:
-            continue
-        if usage.total <= 0:
+        if _skips_disk(fstype, mount):
             continue
         current = grouped.get(source)
         if current is None:
+            if len(grouped) >= 20:
+                continue
             grouped[source] = {
                 "device": source,
                 "mount": mount,
                 "mounts": [mount],
                 "fstype": fstype,
-                "total_bytes": usage.total,
-                "used_bytes": usage.used,
-                "free_bytes": usage.free,
-                "usage_percent": round(usage.used / usage.total * 100, 1),
             }
             continue
         current["mounts"].append(mount)
         if len(mount) < len(current["mount"]):
             current["mount"] = mount
-        if len(grouped) >= 20:
+    rows = []
+    for item in grouped.values():
+        usage = None
+        for mount in sorted(item["mounts"], key=len):
+            try:
+                usage = shutil.disk_usage(mount)
+            except OSError:
+                continue
+            item["mount"] = mount
             break
-    return list(grouped.values())
+        if usage is None or usage.total <= 0:
+            continue
+        item["total_bytes"] = usage.total
+        item["used_bytes"] = usage.used
+        item["free_bytes"] = usage.free
+        item["usage_percent"] = round(usage.used / usage.total * 100, 1)
+        rows.append(item)
+    return rows
 
 
 def read_net_counters(proc: Path) -> dict[str, dict[str, int]]:
@@ -361,50 +392,114 @@ class HardwareService:
         self._prev_at: float | None = None
         self._last: dict | None = None
         self._last_at = 0.0
+        self._inflight: threading.Event | None = None
+        self._model_ready = False
+        self._model_value: str | None = None
+        self._gpu_cache: dict | None = None
+        self._gpu_at = 0.0
+        row = self.db.query_one("SELECT COUNT(*) AS n FROM hardware_samples")
+        self._sample_rows = int(row["n"]) if row else 0
         self._listeners = 0
         self._state_lock = threading.Lock()
         self._pump_task: asyncio.Task | None = None
+        self._prime()
 
     def sample(self) -> dict:
         with self._lock:
+            fresh = self._cached()
+            if fresh is not None:
+                return fresh
+            inflight = self._inflight
+            if inflight is None:
+                inflight = threading.Event()
+                self._inflight = inflight
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            inflight.wait(timeout=3)
+            return self.sample()
+        try:
+            return self._collect()
+        finally:
+            with self._lock:
+                done = self._inflight
+                self._inflight = None
+            if done is not None:
+                done.set()
+
+    def _cached(self) -> dict | None:
+        if self._last is not None and time.monotonic() - self._last_at < 1:
+            return self._last
+        return None
+
+    def _prime(self) -> None:
+        self._prev_cpu = self._cpu()
+        self._prev_net = read_net_counters(self.proc_root)
+        self._prev_at = time.monotonic()
+
+    def _collect(self) -> dict:
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="nexus-hw") as pool:
+            disks_future = pool.submit(read_disks, self.proc_root)
+            temps_future = pool.submit(read_temperatures, self.sys_hwmon)
+            gpu_future = pool.submit(self._gpu)
             now = time.monotonic()
-            if self._last is not None and now - self._last_at < 1:
-                return self._last
-            if self._prev_cpu is None:
-                self._prev_cpu = self._cpu()
-                self._prev_net = read_net_counters(self.proc_root)
-                self._prev_at = now
-                time.sleep(0.2)
+            if self._prev_cpu is None or self._prev_at is None:
+                self._prime()
                 now = time.monotonic()
             current_cpu = self._cpu()
             current_net = read_net_counters(self.proc_root)
             elapsed = max(now - (self._prev_at or now), 0.001)
             usage = cpu_percent(self._prev_cpu, current_cpu) if self._prev_cpu else None
-            load = read_load(self.proc_root)
-            temperatures = read_temperatures(self.sys_hwmon)
+            if usage is None and elapsed < 0.05:
+                time.sleep(0.05)
+                now = time.monotonic()
+                current_cpu = self._cpu()
+                current_net = read_net_counters(self.proc_root)
+                elapsed = max(now - (self._prev_at or now), 0.001)
+                usage = cpu_percent(self._prev_cpu, current_cpu) if self._prev_cpu else None
+            network = self._network_rates(current_net, elapsed)
+            self._prev_cpu = current_cpu
+            self._prev_net = current_net
+            self._prev_at = now
+            temperatures = temps_future.result()
             sample = {
                 "sampled_at": iso(),
                 "cpu": {
                     "usage_percent": usage,
                     "cores": os.cpu_count(),
-                    "model": read_cpu_model(self.proc_root),
-                    **load,
+                    "model": self._cpu_model(),
+                    **read_load(self.proc_root),
                 },
                 "memory": read_memory(self.proc_root),
-                "disks": read_disks(self.proc_root),
-                "network": self._network_rates(current_net, elapsed),
+                "disks": disks_future.result(),
+                "network": network,
                 "battery": read_battery(self.sys_power),
                 "temperatures": temperatures,
-                "gpu": read_nvidia(),
+                "gpu": gpu_future.result(),
             }
-            self._prev_cpu = current_cpu
-            self._prev_net = current_net
-            self._prev_at = now
+        self._store(sample)
+        with self._lock:
             self._last = sample
             self._last_at = time.monotonic()
-            self._store(sample)
-            self._warn_temperature(temperatures)
-            return sample
+        self._warn_temperature(temperatures)
+        return sample
+
+    def _cpu_model(self) -> str | None:
+        if not self._model_ready:
+            self._model_value = read_cpu_model(self.proc_root)
+            self._model_ready = True
+        return self._model_value
+
+    def _gpu(self) -> dict:
+        now = time.monotonic()
+        cached = self._gpu_cache
+        if cached is not None and now - self._gpu_at < 2:
+            return cached
+        value = read_nvidia()
+        self._gpu_cache = value
+        self._gpu_at = time.monotonic()
+        return value
 
     def history(self, limit: int) -> list[dict]:
         rows = self.db.query(
@@ -484,16 +579,22 @@ class HardwareService:
         return rows
 
     def _store(self, sample: dict) -> None:
-        self.db.execute(
-            "INSERT INTO hardware_samples (sampled_at, payload) VALUES (?, ?)",
-            (sample["sampled_at"], json.dumps(sample)),
-        )
         limit = int(self.settings.get("hardware.history_limit"))
-        self.db.execute(
-            "DELETE FROM hardware_samples WHERE id NOT IN ("
-            "SELECT id FROM hardware_samples ORDER BY id DESC LIMIT ?)",
-            (limit,),
-        )
+        payload = json.dumps(sample, separators=(",", ":"))
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO hardware_samples (sampled_at, payload) VALUES (?, ?)",
+                (sample["sampled_at"], payload),
+            )
+            stored = self._sample_rows + 1
+            if stored > limit:
+                self.db.execute(
+                    "DELETE FROM hardware_samples WHERE id IN ("
+                    "SELECT id FROM hardware_samples ORDER BY id ASC LIMIT ?)",
+                    (stored - limit,),
+                )
+                stored = limit
+            self._sample_rows = stored
 
     def _warn_temperature(self, temperatures: list[dict]) -> None:
         threshold = float(self.settings.get("hardware.temp_warning_c"))

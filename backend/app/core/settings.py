@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from pathlib import Path
 
 from app.core.db import Database
@@ -60,17 +61,54 @@ DEFAULTS: dict[str, object] = {
 }
 
 
+def _copy_setting(value: object) -> object:
+    if isinstance(value, list):
+        return [_copy_setting(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _copy_setting(item) for key, item in value.items()}
+    return value
+
+
 class SettingsStore:
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._lock = threading.Lock()
+        self._cache: dict[str, object] | None = None
+        self._generation = 0
 
     def get(self, key: str) -> object:
         if key not in DEFAULTS:
             raise ApiError(404, "unknown_setting", "Unknown setting.")
-        row = self.db.query_one("SELECT value FROM settings WHERE key = ?", (key,))
-        if row is None:
-            return DEFAULTS[key]
-        return json.loads(row["value"])
+        return _copy_setting(self._load_cache()[key])
+
+    def _load_cache(self) -> dict[str, object]:
+        loaded: dict[str, object] = dict(DEFAULTS)
+        for _attempt in range(3):
+            with self._lock:
+                if self._cache is not None:
+                    return self._cache
+                generation = self._generation
+            loaded = dict(DEFAULTS)
+            for row in self.db.query("SELECT key, value FROM settings"):
+                row_key = str(row["key"])
+                if row_key in DEFAULTS:
+                    loaded[row_key] = json.loads(row["value"])
+            with self._lock:
+                if self._cache is not None:
+                    return self._cache
+                if self._generation == generation:
+                    self._cache = loaded
+                    return loaded
+        with self._lock:
+            if self._cache is None:
+                self._cache = loaded
+            return self._cache
+
+    def _remember(self, key: str, value: object) -> None:
+        with self._lock:
+            self._generation += 1
+            if self._cache is not None:
+                self._cache[key] = value
 
     def public_view(self) -> dict[str, object]:
         view: dict[str, object] = {}
@@ -87,9 +125,11 @@ class SettingsStore:
             raise ApiError(404, "unknown_setting", "Unknown setting.")
         cleaned = validate_setting(key, value)
         self._write(key, cleaned)
+        self._remember(key, cleaned)
         if key == "voice.model_profile":
             for dependent, dependent_value in VOICE_PROFILE_DEFAULTS[str(cleaned)].items():
                 self._write(dependent, dependent_value)
+                self._remember(dependent, dependent_value)
         if key in SECRET_KEYS:
             return {"configured": bool(cleaned)}
         return cleaned

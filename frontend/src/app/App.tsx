@@ -1,21 +1,47 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type LazyExoticComponent, type ReactElement } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type LazyExoticComponent, type ReactElement } from "react";
 import { NAV, type IconName } from "./nav";
-import { ConfirmContext, RouteContext, useNavigate } from "./context";
+import { ConfirmContext, HealthContext, RouteContext, useNavigate, type HostHealth } from "./context";
 import { Icon } from "../components/ui";
 import { phrase, useI18n } from "../i18n";
 import { api, errorMessage } from "../services/api";
 
-const DashboardPage = lazy(() => import("../modules/DashboardPage"));
-const HardwarePage = lazy(() => import("../modules/HardwarePage"));
-const SystemPage = lazy(() => import("../modules/SystemPage"));
-const NetworkPage = lazy(() => import("../modules/NetworkPage"));
-const SecurityPage = lazy(() => import("../modules/SecurityPage"));
-const AiPage = lazy(() => import("../modules/AiPage"));
-const VoicePage = lazy(() => import("../modules/VoicePage"));
-const GamePage = lazy(() => import("../modules/GamePage"));
-const ResearchPage = lazy(() => import("../modules/ResearchPage"));
-const MediaPage = lazy(() => import("../modules/MediaPage"));
-const SettingsPage = lazy(() => import("../modules/SettingsPage"));
+const loadDashboard = () => import("../modules/DashboardPage");
+const loadHardware = () => import("../modules/HardwarePage");
+const loadSystem = () => import("../modules/SystemPage");
+const loadNetwork = () => import("../modules/NetworkPage");
+const loadSecurity = () => import("../modules/SecurityPage");
+const loadAi = () => import("../modules/AiPage");
+const loadVoice = () => import("../modules/VoicePage");
+const loadGame = () => import("../modules/GamePage");
+const loadResearch = () => import("../modules/ResearchPage");
+const loadMedia = () => import("../modules/MediaPage");
+const loadSettings = () => import("../modules/SettingsPage");
+
+const DashboardPage = lazy(loadDashboard);
+const HardwarePage = lazy(loadHardware);
+const SystemPage = lazy(loadSystem);
+const NetworkPage = lazy(loadNetwork);
+const SecurityPage = lazy(loadSecurity);
+const AiPage = lazy(loadAi);
+const VoicePage = lazy(loadVoice);
+const GamePage = lazy(loadGame);
+const ResearchPage = lazy(loadResearch);
+const MediaPage = lazy(loadMedia);
+const SettingsPage = lazy(loadSettings);
+
+const PRELOAD: Record<string, () => Promise<unknown>> = {
+  "/": loadDashboard,
+  "/hardware": loadHardware,
+  "/system": loadSystem,
+  "/network": loadNetwork,
+  "/security": loadSecurity,
+  "/ai": loadAi,
+  "/voice": loadVoice,
+  "/game": loadGame,
+  "/research": loadResearch,
+  "/media": loadMedia,
+  "/settings": loadSettings,
+};
 
 const PAGES: Record<string, LazyExoticComponent<() => ReactElement>> = {
   "/": DashboardPage,
@@ -31,11 +57,15 @@ const PAGES: Record<string, LazyExoticComponent<() => ReactElement>> = {
   "/settings": SettingsPage,
 };
 
-interface Health {
-  status: string;
-  version: string;
-  remote_enabled: boolean;
-}
+const PageOutlet = memo(function PageOutlet({ path }: { path: string }) {
+  const { t } = useI18n();
+  const Page = PAGES[path] ?? MissingPage;
+  return (
+    <Suspense fallback={<p className="muted">{t("shell.loading")}</p>}>
+      <Page />
+    </Suspense>
+  );
+});
 
 interface Note {
   id: string;
@@ -58,7 +88,7 @@ export function App() {
   const [path, setPath] = useState(window.location.pathname);
   const [collapsed, setCollapsed] = useState(localStorage.getItem("nexus.sidebar") === "1");
   const [navOpen, setNavOpen] = useState(false);
-  const [health, setHealth] = useState<Health | null>(null);
+  const [health, setHealth] = useState<HostHealth | null>(null);
   const [offline, setOffline] = useState(false);
   const [needsToken, setNeedsToken] = useState(false);
   const [notes, setNotes] = useState<Note[]>([]);
@@ -66,6 +96,7 @@ export function App() {
   const [notesOpen, setNotesOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pending, setPending] = useState<{ summary: string; resolve: (value: boolean) => void } | null>(null);
+  const seenNotes = useRef(new Set<string>());
 
   useEffect(() => {
     const sync = () => setPath(window.location.pathname);
@@ -91,14 +122,18 @@ export function App() {
   useEffect(() => {
     let stop = false;
     const load = async () => {
+      if (document.hidden) return;
       try {
-        const next = await api<Health>("/health");
-        if (!stop) {
-          setHealth(next);
-          setOffline(false);
-        }
-        await api("/api/v1/modules");
-        if (!stop) setNeedsToken(false);
+        const next = await api<HostHealth>("/health");
+        if (stop) return;
+        setHealth(next);
+        setOffline(false);
+        const body = await api<{ unread: number; notifications: Note[] }>("/api/v1/notifications?limit=12");
+        if (stop) return;
+        for (const note of body.notifications) seenNotes.current.add(note.id);
+        setNotes(body.notifications);
+        setUnread(body.unread);
+        setNeedsToken(false);
       } catch (error) {
         if (stop) return;
         if (error instanceof Error && "status" in error && (error as { status: number }).status === 401) {
@@ -106,50 +141,68 @@ export function App() {
           setOffline(false);
           return;
         }
+        setHealth(null);
         setOffline(true);
       }
     };
     const unauthorized = () => setNeedsToken(true);
+    const onVisible = () => {
+      if (!document.hidden) void load();
+    };
     window.addEventListener("nexus:unauthorized", unauthorized);
+    document.addEventListener("visibilitychange", onVisible);
     void load();
     const timer = window.setInterval(() => void load(), 15000);
     return () => {
       stop = true;
       window.clearInterval(timer);
       window.removeEventListener("nexus:unauthorized", unauthorized);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [needsToken]);
 
   useEffect(() => {
     if (needsToken) return undefined;
-    let socket: WebSocket | null = null;
-    const refresh = () => {
-      api<{ unread: number; notifications: Note[] }>("/api/v1/notifications?limit=12")
-        .then((body) => {
-          setNotes(body.notifications);
-          setUnread(body.unread);
-        })
-        .catch(() => undefined);
-    };
-    refresh();
     const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-    socket = new WebSocket(`${protocol}://${window.location.host}/ws/v1/notifications`);
-    socket.onmessage = () => refresh();
-    return () => socket?.close();
+    const socket = new WebSocket(`${protocol}://${window.location.host}/ws/v1/notifications`);
+    socket.onmessage = (event) => {
+      let note: Note | null = null;
+      try {
+        const message = JSON.parse(event.data as string) as { notification?: Note };
+        if (message.notification?.id) note = message.notification;
+      } catch {
+        note = null;
+      }
+      if (!note || seenNotes.current.has(note.id)) return;
+      seenNotes.current.add(note.id);
+      const incoming = note;
+      setNotes((current) => [incoming, ...current.filter((item) => item.id !== incoming.id)].slice(0, 12));
+      if (!incoming.read) setUnread((count) => count + 1);
+    };
+    return () => socket.close();
   }, [needsToken]);
 
-  const navigate = (to: string) => {
+  const navigate = useCallback((to: string) => {
     window.history.pushState(null, "", to);
     window.dispatchEvent(new Event("nexus:navigate"));
     setNavOpen(false);
     setPaletteOpen(false);
     setNotesOpen(false);
-  };
+  }, []);
 
-  const confirm = (summary: string) =>
+  const confirm = useCallback((summary: string) =>
     new Promise<boolean>((resolve) => {
       setPending({ summary, resolve });
-    });
+    }), []);
+
+  const healthValue = useMemo(() => ({ health, offline }), [health, offline]);
+  const closeNotes = useCallback(() => setNotesOpen(false), []);
+  const closePalette = useCallback(() => setPaletteOpen(false), []);
+  const markRead = useCallback((note: Note) => {
+    if (note.read) return;
+    setUnread((count) => Math.max(0, count - 1));
+    setNotes((current) => current.map((item) => (item.id === note.id ? { ...item, read: true } : item)));
+  }, []);
 
   const settle = (value: boolean) => {
     pending?.resolve(value);
@@ -158,11 +211,11 @@ export function App() {
 
   if (needsToken) return <TokenGate onReady={() => setNeedsToken(false)} />;
 
-  const Page = PAGES[path] ?? MissingPage;
   const shellClass = ["shell", collapsed ? "collapsed" : "", navOpen ? "nav-open" : ""].filter(Boolean).join(" ");
   const current = NAV.find((item) => item.href === path);
 
   return (
+    <HealthContext.Provider value={healthValue}>
     <RouteContext.Provider value={navigate}>
       <ConfirmContext.Provider value={confirm}>
         <a className="skip" href="#content">{t("shell.skip")}</a>
@@ -182,6 +235,8 @@ export function App() {
                   className={path === item.href ? "nav-link active" : "nav-link"}
                   aria-current={path === item.href ? "page" : undefined}
                   onClick={() => navigate(item.href)}
+                  onMouseEnter={() => void PRELOAD[item.href]?.()}
+                  onFocus={() => void PRELOAD[item.href]?.()}
                 >
                   <Icon name={item.icon as IconName} />
                   <span>{phrase(t, `nav.${item.id}`, item.label)}</span>
@@ -220,14 +275,12 @@ export function App() {
               {health?.remote_enabled ? (
                 <div className="warning-banner">{t("shell.remoteWarning")}</div>
               ) : null}
-              <Suspense fallback={<p className="muted">{t("shell.loading")}</p>}>
-                <Page />
-              </Suspense>
+              <PageOutlet path={path} />
             </main>
           </div>
         </div>
-        {notesOpen ? <Notes notes={notes} onClose={() => setNotesOpen(false)} /> : null}
-        {paletteOpen ? <Palette onClose={() => setPaletteOpen(false)} /> : null}
+        {notesOpen ? <Notes notes={notes} onClose={closeNotes} onRead={markRead} /> : null}
+        {paletteOpen ? <Palette onClose={closePalette} /> : null}
         {pending ? (
           <div className="dialog-backdrop">
             <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
@@ -242,6 +295,7 @@ export function App() {
         ) : null}
       </ConfirmContext.Provider>
     </RouteContext.Provider>
+    </HealthContext.Provider>
   );
 }
 
@@ -281,7 +335,7 @@ function TokenGate({ onReady }: { onReady: () => void }) {
   );
 }
 
-function Notes({ notes, onClose }: { notes: Note[]; onClose: () => void }) {
+function Notes({ notes, onClose, onRead }: { notes: Note[]; onClose: () => void; onRead: (note: Note) => void }) {
   const { t } = useI18n();
   const navigate = useNavigate();
   const panelRef = useRef<HTMLDivElement>(null);
@@ -316,6 +370,7 @@ function Notes({ notes, onClose }: { notes: Note[]; onClose: () => void }) {
           <button
             key={note.id}
             onClick={() => {
+              onRead(note);
               void api(`/api/v1/notifications/${note.id}/read`, { method: "POST" }).catch(() => undefined);
               if (note.link) navigate(note.link);
               onClose();

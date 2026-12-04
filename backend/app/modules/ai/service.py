@@ -51,6 +51,12 @@ class AiService:
         self._active = 0
         self._tokens: dict[str, CancelToken] = {}
         self._threads: list[threading.Thread] = []
+        self._tags_lock = threading.Lock()
+        self._tags_at = 0.0
+        self._tags_timeout = 0.0
+        self._tags_base = ""
+        self._tags_status: dict | None = None
+        self._tags_payload: dict | None = None
 
     def ensure_default_profile(self) -> None:
         row = self.db.query_one("SELECT COUNT(*) AS n FROM ai_profiles")
@@ -76,9 +82,36 @@ class AiService:
         return assert_local_http_url(configured or self.config.ollama_base_url)
 
     def provider_status(self, timeout: float = 0.8) -> dict:
+        status, _payload = self._load_tags(timeout)
+        return status
+
+    def _load_tags(self, timeout: float) -> tuple[dict, dict | None]:
         try:
             base = self.base_url()
-            status, _payload = ollama.get_tags(base, timeout=timeout)
+        except ApiError:
+            base = ""
+        now = time.monotonic()
+        with self._tags_lock:
+            if (
+                self._tags_status is not None
+                and self._tags_base == base
+                and now - self._tags_at < 3
+                and self._tags_timeout >= timeout
+            ):
+                return self._tags_status, self._tags_payload
+        status, payload = self._request_tags(timeout)
+        with self._tags_lock:
+            self._tags_status = status
+            self._tags_payload = payload
+            self._tags_base = base
+            self._tags_timeout = timeout
+            self._tags_at = time.monotonic()
+            return status, payload
+
+    def _request_tags(self, timeout: float) -> tuple[dict, dict | None]:
+        try:
+            base = self.base_url()
+            status, payload = ollama.get_tags(base, timeout=timeout)
         except (ApiError, ConnectionError, OSError, TimeoutError) as exc:
             reason = getattr(exc, "reason", None)
             text = str(reason or exc)
@@ -89,19 +122,17 @@ class AiService:
                 "available": False,
                 "base_url": str(self.settings.get("ai.ollama_base_url") or self.config.ollama_base_url),
                 "reason": text[:300],
-            }
+            }, None
         if status != 200:
-            return {"id": "ollama", "available": False, "base_url": base, "reason": f"Ollama returned HTTP {status}."}
-        return {"id": "ollama", "available": True, "base_url": base, "reason": ""}
+            return {"id": "ollama", "available": False, "base_url": base, "reason": f"Ollama returned HTTP {status}."}, None
+        if not isinstance(payload, dict):
+            payload = {}
+        return {"id": "ollama", "available": True, "base_url": base, "reason": ""}, payload
 
     def models(self) -> dict:
-        status = self.provider_status(timeout=2)
-        if not status["available"]:
+        status, payload = self._load_tags(2)
+        if not status["available"] or not isinstance(payload, dict):
             return {"available": False, "base_url": status["base_url"], "reason": status["reason"], "models": []}
-        try:
-            _code, payload = ollama.get_tags(status["base_url"], timeout=2)
-        except (ConnectionError, OSError, TimeoutError) as exc:
-            return {"available": False, "base_url": status["base_url"], "reason": str(exc)[:300], "models": []}
         models = []
         for item in payload.get("models") or []:
             if not isinstance(item, dict):
@@ -123,6 +154,8 @@ class AiService:
         except (ConnectionError, OSError, TimeoutError) as exc:
             status, code, message = _ollama_failure(exc)
             raise ApiError(status, code, message) from exc
+        with self._tags_lock:
+            self._tags_at = 0.0
         return cleaned
 
     def list_profiles(self) -> list[dict]:

@@ -4,6 +4,23 @@ import { api } from "../services/api";
 export const RouteContext = createContext<(to: string) => void>(() => undefined);
 export const ConfirmContext = createContext<(summary: string) => Promise<boolean>>(async () => false);
 
+export interface HostHealth {
+  status: string;
+  version: string;
+  bind_host: string;
+  remote_enabled: boolean;
+  time: string;
+}
+
+export const HealthContext = createContext<{ health: HostHealth | null; offline: boolean }>({
+  health: null,
+  offline: false,
+});
+
+export function useHostHealth() {
+  return useContext(HealthContext);
+}
+
 export function useNavigate() {
   return useContext(RouteContext);
 }

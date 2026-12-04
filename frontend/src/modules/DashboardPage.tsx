@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useHostHealth } from "../app/context";
 import { Badge, Meter, PageHeader, Sparkline } from "../components/ui";
 import { phrase, useI18n, type Translate } from "../i18n";
 import { api, errorMessage } from "../services/api";
@@ -24,30 +25,22 @@ interface ModuleInfo {
   detail: string;
 }
 
-interface HealthInfo {
-  status: string;
-  version: string;
-  bind_host: string;
-  remote_enabled: boolean;
-  time: string;
-}
-
 const WIDGETS = ["health", "cpu", "memory", "disks", "battery", "notifications", "modules"];
 
 export default function DashboardPage() {
   const { t } = useI18n();
+  const { health, offline } = useHostHealth();
   const [metrics, setMetrics] = useState<Metrics | null>(null);
   const [history, setHistory] = useState<number[]>([]);
   const [modules, setModules] = useState<ModuleInfo[]>([]);
   const [notes, setNotes] = useState<{ id: string; title: string; level: string }[]>([]);
   const [widgets, setWidgets] = useState<string[]>(WIDGETS);
   const [error, setError] = useState("");
-  const [health, setHealth] = useState<HealthInfo | null>(null);
-  const [healthDown, setHealthDown] = useState(false);
 
   useEffect(() => {
     let stop = false;
     const loadMetrics = () => {
+      if (document.hidden) return;
       api<Metrics>("/api/v1/hardware/metrics")
         .then((body) => {
           if (stop) return;
@@ -59,17 +52,6 @@ export default function DashboardPage() {
         .catch((reason: unknown) => {
           if (!stop) setError(errorMessage(reason));
         });
-      api<HealthInfo>("/health")
-        .then((body) => {
-          if (stop) return;
-          setHealth(body);
-          setHealthDown(false);
-        })
-        .catch(() => {
-          if (stop) return;
-          setHealth(null);
-          setHealthDown(true);
-        });
     };
     api<{ modules: ModuleInfo[] }>("/api/v1/modules").then((body) => setModules(body.modules)).catch(() => undefined);
     api<{ notifications: { id: string; title: string; level: string }[] }>("/api/v1/notifications?limit=5")
@@ -78,11 +60,16 @@ export default function DashboardPage() {
     api<{ settings: { "dashboard.widgets": string[] } }>("/api/v1/settings")
       .then((body) => setWidgets(body.settings["dashboard.widgets"]))
       .catch(() => undefined);
+    const onVisible = () => {
+      if (!document.hidden) loadMetrics();
+    };
     loadMetrics();
     const timer = window.setInterval(loadMetrics, 4000);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       stop = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);
 
@@ -123,7 +110,7 @@ export default function DashboardPage() {
                 <p className="muted">{t("dashboard.remote", { state: health.remote_enabled ? t("dashboard.enabled") : t("dashboard.disabled") })}</p>
                 <p className="muted">{t("dashboard.time", { time: health.time })}</p>
               </>
-            ) : healthDown ? (
+            ) : offline ? (
               <>
                 <p><Badge status="unavailable">{t("dashboard.notReachable")}</Badge></p>
                 <p className="muted">{t("dashboard.backendDown")}</p>

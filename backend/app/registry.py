@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import threading
+import time
+
 from app.context import AppContext
 from app.core.logging import get_logger
 from app.modules.game.validate import inspect_java
@@ -66,8 +69,25 @@ def _voice(ctx: AppContext) -> dict:
     return ctx.voice.health()
 
 
+_JAVA_LOCK = threading.Lock()
+_JAVA_CACHE: tuple[float, dict] | None = None
+_JAVA_TTL = 30.0
+
+
+def _cached_java() -> dict:
+    global _JAVA_CACHE
+    now = time.monotonic()
+    with _JAVA_LOCK:
+        if _JAVA_CACHE is not None and now - _JAVA_CACHE[0] < _JAVA_TTL:
+            return _JAVA_CACHE[1]
+    found = inspect_java("java")
+    with _JAVA_LOCK:
+        _JAVA_CACHE = (time.monotonic(), found)
+        return found
+
+
 def _game(_ctx: AppContext) -> dict:
-    java = inspect_java("java")
+    java = _cached_java()
     if java["ok"]:
         return {"status": "ok", "detail": "Java is available. Servers start only from saved profiles."}
     return {"status": "degraded", "detail": java["reason"]}

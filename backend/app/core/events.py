@@ -44,6 +44,8 @@ class EventBus:
 
     def __post_init__(self) -> None:
         self.recent = deque(maxlen=self.max_recent)
+        row = self.db.query_one("SELECT COUNT(*) AS n FROM events")
+        self._stored = int(row["n"]) if row else 0
 
     def subscribe(self, pattern: str, callback: Listener) -> None:
         with self._lock:
@@ -53,14 +55,20 @@ class EventBus:
         event.id = event.id or str(uuid4())
         event.created_at = event.created_at or iso()
         if event.persist:
-            self.db.execute(
-                "INSERT INTO events (id, name, source, payload, created_at) VALUES (?, ?, ?, ?, ?)",
-                (event.id, event.name, event.source, json.dumps(event.payload), event.created_at),
-            )
-            self.db.execute(
-                "DELETE FROM events WHERE id NOT IN ("
-                "SELECT id FROM events ORDER BY created_at DESC LIMIT 1000)"
-            )
+            with self.db.transaction():
+                self.db.execute(
+                    "INSERT INTO events (id, name, source, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (event.id, event.name, event.source, json.dumps(event.payload), event.created_at),
+                )
+                stored = self._stored + 1
+                if stored > 1000:
+                    self.db.execute(
+                        "DELETE FROM events WHERE rowid IN ("
+                        "SELECT rowid FROM events ORDER BY created_at ASC LIMIT ?)",
+                        (stored - 1000,),
+                    )
+                    stored = 1000
+                self._stored = stored
         record = event.to_dict()
         with self._lock:
             self.recent.append(record)

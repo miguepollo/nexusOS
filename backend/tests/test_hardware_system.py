@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from fastapi.testclient import TestClient
 
-from app.modules.hardware.collector import cpu_percent, read_temperatures, sensor_display_name
+from app.modules.hardware import collector
+from app.modules.hardware.collector import cpu_percent, read_disks, read_temperatures, sensor_display_name
 from app.modules.system.probe import _unescape_unit
 
 
@@ -43,6 +46,45 @@ def test_known_sensor_names(tmp_path) -> None:
 
 def test_systemd_unit_escapes() -> None:
     assert _unescape_unit(r"app-gnome\x2dkeyring.service") == "app-gnome-keyring.service"
+
+
+def test_remote_filesystems_are_not_measured(tmp_path, monkeypatch) -> None:
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    (proc / "mounts").write_text(
+        "server:/share /mnt/share nfs rw 0 0\n"
+        "//nas/docs /mnt/docs cifs rw 0 0\n"
+        "/dev/sda1 / ext4 rw 0 0\n"
+        "/dev/sda1 /home ext4 rw 0 0\n",
+        encoding="utf-8",
+    )
+    calls: list[str] = []
+
+    def usage(path: str):
+        calls.append(path)
+        return SimpleNamespace(total=100, used=40, free=60)
+
+    monkeypatch.setattr("app.modules.hardware.collector.shutil.disk_usage", usage)
+    disks = read_disks(proc)
+    assert calls == ["/"]
+    assert len(disks) == 1
+    assert disks[0]["mount"] == "/"
+    assert "/home" in disks[0]["mounts"]
+    assert disks[0]["usage_percent"] == 40.0
+
+
+def test_hardware_sample_reuses_the_last_reading(client: TestClient, monkeypatch) -> None:
+    calls = {"n": 0}
+    original = collector.read_nvidia
+
+    def wrapped():
+        calls["n"] += 1
+        return original()
+
+    monkeypatch.setattr(collector, "read_nvidia", wrapped)
+    assert client.get("/api/v1/hardware/metrics").status_code == 200
+    assert client.get("/api/v1/hardware/metrics").status_code == 200
+    assert calls["n"] == 1
 
 
 def test_cpu_percent_math() -> None:

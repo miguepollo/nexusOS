@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import json
 import os
 import platform
@@ -61,28 +62,48 @@ def overview() -> dict:
     }
 
 
-def processes(limit: int = 15) -> dict:
-    rows = []
-    proc = Path("/proc")
+def _page_size() -> int:
     try:
-        entries = list(proc.iterdir())
+        return int(os.sysconf("SC_PAGE_SIZE"))
+    except (AttributeError, OSError, ValueError):
+        return 4096
+
+
+_PAGE_SIZE = _page_size()
+
+
+def processes(limit: int = 15) -> dict:
+    """Top processes by resident memory. Reads statm instead of the full status file."""
+    heap: list[tuple[int, int, str]] = []
+    count = 0
+    try:
+        entries = os.scandir("/proc")
     except OSError as exc:
         return {"available": False, "reason": str(exc), "count": 0, "top": []}
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            name = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
-            rss_kb = 0
-            for line in (entry / "status").read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.startswith("VmRSS:"):
-                    rss_kb = int(line.split()[1])
-                    break
-        except (OSError, IndexError, ValueError):
-            continue
-        rows.append({"pid": int(entry.name), "name": name, "rss_kb": rss_kb})
-    rows.sort(key=lambda item: item["rss_kb"], reverse=True)
-    return {"available": True, "reason": "", "count": len(rows), "top": rows[:limit]}
+    with entries:
+        for entry in entries:
+            name = entry.name
+            if not name.isdigit():
+                continue
+            try:
+                with open(entry.path + "/statm", encoding="utf-8", errors="replace") as handle:
+                    rss_pages = int(handle.readline().split()[1])
+                with open(entry.path + "/comm", encoding="utf-8", errors="replace") as handle:
+                    comm = handle.readline().strip()
+            except (OSError, IndexError, ValueError):
+                continue
+            count += 1
+            rss_kb = rss_pages * _PAGE_SIZE // 1024
+            pid = int(name)
+            if len(heap) < limit:
+                heapq.heappush(heap, (rss_kb, pid, comm))
+            elif rss_kb > heap[0][0]:
+                heapq.heapreplace(heap, (rss_kb, pid, comm))
+    top = [
+        {"pid": pid, "name": comm, "rss_kb": rss_kb}
+        for rss_kb, pid, comm in sorted(heap, reverse=True)
+    ]
+    return {"available": True, "reason": "", "count": count, "top": top}
 
 
 def _unescape_unit(value: str) -> str:
