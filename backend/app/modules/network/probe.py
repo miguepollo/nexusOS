@@ -12,6 +12,9 @@ from app.core.errors import ApiError
 
 DISCOVER_PORTS_LIMIT = 3
 CONNECT_TIMEOUT = 0.4
+_IFACE_TTL = 5.0
+_IFACE_LOCK = threading.Lock()
+_IFACE_CACHE: tuple[float, dict] | None = None
 
 
 def _run_ip(args: list[str]) -> list | None:
@@ -63,6 +66,20 @@ def gateway_from_proc(proc: Path) -> dict | None:
 
 
 def interfaces(proc: Path | None = None) -> dict:
+    global _IFACE_CACHE
+    if proc is None:
+        now = time.monotonic()
+        with _IFACE_LOCK:
+            if _IFACE_CACHE is not None and now - _IFACE_CACHE[0] < _IFACE_TTL:
+                return _IFACE_CACHE[1]
+    data = _read_interfaces(proc)
+    if proc is None:
+        with _IFACE_LOCK:
+            _IFACE_CACHE = (time.monotonic(), data)
+    return data
+
+
+def _read_interfaces(proc: Path | None = None) -> dict:
     proc_root = proc or Path("/proc")
     data = _run_ip(["addr"])
     routes = _run_ip(["route"])

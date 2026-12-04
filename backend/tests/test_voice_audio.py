@@ -20,6 +20,12 @@ def test_resample_48k_to_16k_length() -> None:
     assert resampled[0] == 16384
 
 
+def test_rms_uses_unit_interval_for_float_capture() -> None:
+    assert capture.rms([0.5, -0.5], unit=True) == 0.5
+    assert capture.rms([16384, -16384]) == 0.5
+    assert capture.rms([]) == 0.0
+
+
 def test_capture_queue_drops_the_oldest_block() -> None:
     blocks = capture.BlockQueue(max_blocks=2)
     blocks.put([1.0])

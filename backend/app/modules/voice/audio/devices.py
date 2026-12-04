@@ -54,6 +54,7 @@ class LocalEngine:
         self._mode = "ptt"
         self._buffer: list[int] = []
         self._vad_buffer: list[int] = []
+        self._vad_offset = 0
         self._final_text = ""
         self._partial_text = ""
         self._speech_samples = 0
@@ -100,6 +101,7 @@ class LocalEngine:
             self._mode = mode
             self._buffer = []
             self._vad_buffer = []
+            self._vad_offset = 0
             self._final_text = ""
             self._partial_text = ""
             self._speech_samples = 0
@@ -185,7 +187,7 @@ class LocalEngine:
             samples = capture.resample_to_16k(block, self.capture.rate)
             if not samples:
                 continue
-            self.callbacks.on_levels(capture.rms(block))
+            self.callbacks.on_levels(capture.rms(block, unit=True))
             with self._lock:
                 self._buffer.extend(samples)
             speech = self._speech_frames(samples)
@@ -241,11 +243,17 @@ class LocalEngine:
     def _speech_frames(self, samples: list[int]) -> bool:
         self._vad_buffer.extend(samples)
         speech = False
-        while len(self._vad_buffer) >= FRAME:
-            frame = self._vad_buffer[:FRAME]
-            del self._vad_buffer[:FRAME]
+        offset = self._vad_offset
+        end = len(self._vad_buffer)
+        while end - offset >= FRAME:
+            frame = self._vad_buffer[offset : offset + FRAME]
+            offset += FRAME
             if self.vad.score(frame) >= vad.SPEECH_THRESHOLD:
                 speech = True
+        if offset > 4096:
+            del self._vad_buffer[:offset]
+            offset = 0
+        self._vad_offset = offset
         return speech
 
     def _partial_model_name(self) -> str:

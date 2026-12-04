@@ -59,6 +59,8 @@ class NotificationService:
     def __init__(self, db: Database, bus: EventBus) -> None:
         self.db = db
         self.bus = bus
+        row = self.db.query_one("SELECT COUNT(*) AS n FROM notifications")
+        self._stored = int(row["n"]) if row else 0
 
     def create(
         self,
@@ -92,25 +94,30 @@ class NotificationService:
             "dedupe_key": dedupe_key,
             "created_at": iso(),
         }
-        self.db.execute(
-            "INSERT INTO notifications (id, level, module_id, title, body, link, read, dedupe_key, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
-            (
-                record["id"],
-                level,
-                module_id,
-                title,
-                body,
-                link,
-                dedupe_key,
-                record["created_at"],
-            ),
-        )
-        self.db.execute(
-            "DELETE FROM notifications WHERE id NOT IN ("
-            "SELECT id FROM notifications ORDER BY created_at DESC LIMIT ?)",
-            (NOTIFICATION_LIMIT,),
-        )
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO notifications (id, level, module_id, title, body, link, read, dedupe_key, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                (
+                    record["id"],
+                    level,
+                    module_id,
+                    title,
+                    body,
+                    link,
+                    dedupe_key,
+                    record["created_at"],
+                ),
+            )
+            stored = self._stored + 1
+            if stored > NOTIFICATION_LIMIT:
+                self.db.execute(
+                    "DELETE FROM notifications WHERE rowid IN ("
+                    "SELECT rowid FROM notifications ORDER BY created_at ASC LIMIT ?)",
+                    (stored - NOTIFICATION_LIMIT,),
+                )
+                stored = NOTIFICATION_LIMIT
+            self._stored = stored
         self.bus.publish(
             Event(name="notification.created", source=module_id, payload=record, persist=False)
         )

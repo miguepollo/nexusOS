@@ -38,20 +38,46 @@ export default function HardwarePage() {
     api<{ samples: { cpu_percent: number | null }[] }>("/api/v1/hardware/history?limit=40")
       .then((body) => setHistory(body.samples.flatMap((item) => (item.cpu_percent == null ? [] : [item.cpu_percent]))))
       .catch((reason: unknown) => setError(errorMessage(reason)));
-    const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-    const socket = new WebSocket(`${protocol}://${window.location.host}/ws/v1/hardware`);
-    socket.onopen = () => setLive(true);
-    socket.onclose = () => setLive(false);
-    socket.onmessage = (event) => {
-      const message = JSON.parse(event.data) as { type: string; sample?: Sample };
-      if (message.type === "metrics" && message.sample) {
-        setSample(message.sample);
-        if (message.sample.cpu.usage_percent != null) {
-          setHistory((current) => [...current, message.sample?.cpu.usage_percent as number].slice(-40));
+    let socket: WebSocket | null = null;
+    let stopped = false;
+    const connect = () => {
+      if (stopped || document.hidden || socket) return;
+      const protocol = window.location.protocol === "https:" ? "wss" : "ws";
+      const next = new WebSocket(`${protocol}://${window.location.host}/ws/v1/hardware`);
+      socket = next;
+      next.onopen = () => setLive(true);
+      next.onclose = () => {
+        if (socket !== next) return;
+        socket = null;
+        setLive(false);
+      };
+      next.onmessage = (event) => {
+        const message = JSON.parse(event.data as string) as { type: string; sample?: Sample };
+        if (message.type === "metrics" && message.sample) {
+          setSample(message.sample);
+          if (message.sample.cpu.usage_percent != null) {
+            setHistory((current) => [...current, message.sample?.cpu.usage_percent as number].slice(-40));
+          }
         }
-      }
+      };
     };
-    return () => socket.close();
+    const onVisible = () => {
+      if (document.hidden) {
+        const current = socket;
+        socket = null;
+        current?.close();
+        setLive(false);
+        return;
+      }
+      connect();
+    };
+    connect();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      stopped = true;
+      document.removeEventListener("visibilitychange", onVisible);
+      socket?.close();
+    };
   }, []);
 
   return (

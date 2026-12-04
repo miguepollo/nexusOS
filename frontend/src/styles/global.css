@@ -101,8 +101,7 @@ a { color: var(--cyan); }
   gap: 12px;
   align-items: center;
   padding: 14px 22px;
-  backdrop-filter: blur(16px);
-  background: rgba(9, 12, 17, 0.72);
+  background: rgba(9, 12, 17, 0.96);
   border-bottom: 1px solid var(--line);
 }
 .topbar h1 { margin: 0; font-size: 18px; font-weight: 600; }

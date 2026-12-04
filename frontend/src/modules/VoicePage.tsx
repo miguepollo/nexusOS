@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState, type RefObject } from "react";
 import { useI18n } from "../i18n";
 import { api, errorMessage } from "../services/api";
 import "../styles/voice-hud.css";
@@ -155,40 +155,72 @@ function percent(value: number | null | undefined): string {
 }
 
 const REACTOR_BARS = 48;
+const REACTOR_ANGLES = Array.from({ length: REACTOR_BARS }, (_, index) => {
+  const angle = (index / REACTOR_BARS) * Math.PI * 2 - Math.PI / 2;
+  return [Math.cos(angle), Math.sin(angle)] as const;
+});
 
-function ReactorMark({ levels, live }: { levels: number[]; live: boolean }) {
-  const samples = Array.from({ length: REACTOR_BARS }, (_, index) => {
-    const value = levels[levels.length - REACTOR_BARS + index];
-    return value == null ? 0 : Math.max(0, Math.min(1, value));
-  });
-  return (
-    <svg className="reactor-svg" viewBox="0 0 200 200" aria-hidden="true">
-      <circle className="orbit orbit-outer" cx="100" cy="100" r="96" />
-      <circle className="orbit orbit-slow" cx="100" cy="100" r="86" />
-      <circle className="orbit orbit-fast" cx="100" cy="100" r="72" />
-      <circle className="orbit orbit-inner" cx="100" cy="100" r="46" />
-      {samples.map((value, index) => {
-        const angle = (index / REACTOR_BARS) * Math.PI * 2 - Math.PI / 2;
-        const inner = 50;
-        const outer = inner + (live ? 6 + value * 16 : 5);
-        const cos = Math.cos(angle);
-        const sin = Math.sin(angle);
-        return (
-          <line
-            key={index}
-            className="reactor-bar"
-            x1={100 + cos * inner}
-            y1={100 + sin * inner}
-            x2={100 + cos * outer}
-            y2={100 + sin * outer}
-          />
-        );
-      })}
-      <circle className="reactor-core" cx="100" cy="100" r={live ? 16 : 11} />
-      <circle className="reactor-dot" cx="100" cy="100" r="3.5" />
-    </svg>
-  );
+interface ReactorHandle {
+  push: (rms: number) => void;
 }
+
+const ReactorMark = memo(forwardRef<ReactorHandle, { live: boolean; levelTarget: RefObject<HTMLElement | null> }>(
+  function ReactorMark({ live, levelTarget }, ref) {
+    const [levels, setLevels] = useState<number[]>([]);
+    const frame = useRef(0);
+    const pending = useRef<number | null>(null);
+    useImperativeHandle(ref, () => ({
+      push(rms: number) {
+        pending.current = Math.max(0, Math.min(1, rms));
+        if (frame.current !== 0) return;
+        frame.current = requestAnimationFrame(() => {
+          frame.current = 0;
+          const value = pending.current;
+          if (value == null) return;
+          levelTarget.current?.style.setProperty("--level", value.toFixed(4));
+          setLevels((current) => {
+            const start = current.length >= REACTOR_BARS ? current.length - REACTOR_BARS + 1 : 0;
+            const next = current.slice(start);
+            next.push(value);
+            return next;
+          });
+        });
+      },
+    }), [levelTarget]);
+    useEffect(() => () => {
+      if (frame.current !== 0) cancelAnimationFrame(frame.current);
+    }, []);
+    const samples = Array.from({ length: REACTOR_BARS }, (_, index) => {
+      const value = levels[levels.length - REACTOR_BARS + index];
+      return value == null ? 0 : value;
+    });
+    return (
+      <svg className="reactor-svg" viewBox="0 0 200 200" aria-hidden="true">
+        <circle className="orbit orbit-outer" cx="100" cy="100" r="96" />
+        <circle className="orbit orbit-slow" cx="100" cy="100" r="86" />
+        <circle className="orbit orbit-fast" cx="100" cy="100" r="72" />
+        <circle className="orbit orbit-inner" cx="100" cy="100" r="46" />
+        {samples.map((value, index) => {
+          const [cos, sin] = REACTOR_ANGLES[index];
+          const inner = 50;
+          const outer = inner + (live ? 6 + value * 16 : 5);
+          return (
+            <line
+              key={index}
+              className="reactor-bar"
+              x1={100 + cos * inner}
+              y1={100 + sin * inner}
+              x2={100 + cos * outer}
+              y2={100 + sin * outer}
+            />
+          );
+        })}
+        <circle className="reactor-core" cx="100" cy="100" r={live ? 16 : 11} />
+        <circle className="reactor-dot" cx="100" cy="100" r="3.5" />
+      </svg>
+    );
+  },
+));
 
 export default function VoicePage() {
   const { t } = useI18n();
@@ -196,7 +228,6 @@ export default function VoicePage() {
   const [plan, setPlan] = useState<VoicePlan | null>(null);
   const [partial, setPartial] = useState("");
   const [stable, setStable] = useState("");
-  const [levels, setLevels] = useState<number[]>([]);
   const [error, setError] = useState("");
   const [held, setHeld] = useState(false);
   const [approved, setApproved] = useState<string[]>([]);
@@ -209,6 +240,8 @@ export default function VoicePage() {
   const [initialized, setInitialized] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
   const pointerRelease = useRef<(() => void) | null>(null);
+  const reactorRef = useRef<ReactorHandle>(null);
+  const hudRef = useRef<HTMLElement>(null);
 
   const applyStatus = (next: Partial<VoiceStatus>) => {
     setStatus((current) => {
@@ -264,7 +297,7 @@ export default function VoicePage() {
           applyStatus(message.status);
           return;
         case "levels":
-          setLevels((current) => [...current.slice(-63), message.rms]);
+          reactorRef.current?.push(message.rms);
           return;
         case "partial":
           setPartial(message.text);
@@ -291,17 +324,23 @@ export default function VoicePage() {
   useEffect(() => {
     let stopped = false;
     const load = () => {
+      if (stopped || document.hidden) return;
       api<HardwareMetrics>("/api/v1/hardware/metrics")
         .then((body) => {
           if (!stopped) setMetrics(body);
         })
         .catch(() => undefined);
     };
+    const onVisible = () => {
+      if (!document.hidden) load();
+    };
     load();
     const timer = window.setInterval(load, 4000);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       stopped = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);
 
@@ -388,7 +427,6 @@ export default function VoicePage() {
 
   const finalText = plan?.transcript || status?.final || "";
   const heard = held ? (partial || stable || finalText) : (finalText || stable || partial);
-  const level = levels.length > 0 ? Math.max(0, Math.min(1, levels[levels.length - 1] ?? 0)) : 0;
   const live = held || status?.state === "CAPTURING" || status?.state === "SPEAKING";
   const hudClass = ["hud", status?.enabled ? "is-armed" : "is-off", live ? "is-live" : ""].filter(Boolean).join(" ");
   const session = !status
@@ -413,7 +451,7 @@ export default function VoicePage() {
   ];
 
   return (
-    <section className={hudClass} style={{ ["--level" as string]: String(level) }}>
+    <section className={hudClass} ref={hudRef}>
       <header className="hud-bar">
         <div>
           <p className="hud-kicker">NEXUS</p>
@@ -475,7 +513,7 @@ export default function VoicePage() {
                 .catch((reason: unknown) => setError(errorMessage(reason)));
             }}
           >
-            <ReactorMark levels={levels} live={live} />
+            <ReactorMark ref={reactorRef} live={live} levelTarget={hudRef} />
             <span className="reactor-caption">{held ? t("voice.holding") : t("voice.hold")}</span>
           </button>
           {status && !status.enabled ? <p className="hud-note">{t("voice.armFirst")}</p> : null}
